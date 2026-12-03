@@ -64,6 +64,11 @@ function getAudioContext() {
   if (!audioCtx) {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (AudioCtx) audioCtx = new AudioCtx();
+    if (audioCtx) {
+      audioCtx.onstatechange = () => {
+        if (chimesEnabled && audioCtx.state !== "running") audioCtx.resume().catch(() => {});
+      };
+    }
   }
   if (audioCtx && audioCtx.state === "suspended") {
     audioCtx.resume();
@@ -130,25 +135,164 @@ function playChime(freq = 523.25, duration = 1.1, volume = 0.14) {
 }
 
 const SCALE = [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5];
-const MELODY = [659.25, 783.99, 880.0, 783.99, 659.25, 587.33, 523.25, 587.33];
+
+// Sleepy music-box lullaby in F major (F → Dm → Bb → C). null = quiet rest.
+const MELODY = [
+  // F
+  440.0, 523.25, 440.0, 349.23, 392.0, 440.0, 349.23, null,
+  // Dm
+  587.33, 523.25, 440.0, 349.23, 440.0, 392.0, 349.23, null,
+  // Bb
+  587.33, 523.25, 466.16, 349.23, 466.16, 440.0, 349.23, null,
+  // C
+  392.0, 329.63, 392.0, 440.0, 392.0, 329.63, 261.63, null
+];
+// Warm pad chords under the melody: F, Dm, Bb, C
+const PADS = [
+  [174.61, 220.0, 261.63],
+  [146.83, 220.0, 293.66],
+  [116.54, 174.61, 233.08],
+  [130.81, 196.0, 261.63]
+];
+
+function playSoft(freq, duration = 3.4, volume = 0.055, attack = 0.25) {
+  if (!chimesEnabled) return;
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const gain = ctx.createGain();
+    const lp = ctx.createBiquadFilter();
+    lp.type = "lowpass";
+    lp.frequency.value = 1100;
+
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.exponentialRampToValueAtTime(volume, now + attack);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+
+    [[freq, 1], [freq * 2, 0.12]].forEach(([f, g], i) => {
+      const o = ctx.createOscillator();
+      const og = ctx.createGain();
+      o.type = "sine";
+      o.frequency.setValueAtTime(f, now);
+      o.detune.setValueAtTime(i ? 4 : 0, now);
+      og.gain.value = g;
+      o.connect(og);
+      og.connect(gain);
+      o.start(now);
+      o.stop(now + duration + 0.05);
+    });
+
+    gain.connect(lp);
+    lp.connect(ctx.destination);
+  } catch {}
+}
 const playRandomChime = () =>
   playChime(SCALE[Math.floor(Math.random() * SCALE.length)], rnd(0.85, 1.4), 0.13);
 
-function startAmbientMelody() {
+// The lullaby is rendered ONCE into a looping audio buffer. After that it needs no timers,
+// so it keeps playing even when the tab is in the background or throttled.
+const LULLABY_STEP = 2.5; // seconds per note
+const LULLABY_LOOP = MELODY.length * LULLABY_STEP;
+const LULLABY_TAIL = 9;
+let lullabyBuffer = null;
+let lullabyBuilding = null;
+let loopSrc = null;
+let loopGain = null;
+let loopToken = 0;
+
+function buildLullaby() {
+  if (lullabyBuffer) return Promise.resolve(lullabyBuffer);
+  if (lullabyBuilding) return lullabyBuilding;
+
+  lullabyBuilding = (async () => {
+    const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    if (!OAC) return null;
+    const sr = 32000;
+    const off = new OAC(1, Math.ceil(sr * (LULLABY_LOOP + LULLABY_TAIL)), sr);
+
+    const lp = off.createBiquadFilter();
+    lp.type = "lowpass";
+    lp.frequency.value = 1100;
+    lp.connect(off.destination);
+
+    const note = (freq, t, dur, vol, attack) => {
+      const g = off.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(vol, t + attack);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      g.connect(lp);
+      [[freq, 1, 0], [freq * 2, 0.12, 4]].forEach(([f, amp, det]) => {
+        const o = off.createOscillator();
+        const og = off.createGain();
+        o.type = "sine";
+        o.frequency.value = f;
+        o.detune.value = det;
+        og.gain.value = amp;
+        o.connect(og);
+        og.connect(g);
+        o.start(t);
+        o.stop(t + dur + 0.05);
+      });
+    };
+
+    MELODY.forEach((f, i) => {
+      const t = i * LULLABY_STEP;
+      if (i % 8 === 0) PADS[(i / 8) % PADS.length].forEach((pf) => note(pf, t, 8 * LULLABY_STEP, 0.028, 2));
+      if (f) note(f, t, 4.5, 0.055, 0.4);
+    });
+
+    const rendered = await off.startRendering();
+    // fold the ringing tail back onto the start so the loop is seamless
+    const data = rendered.getChannelData(0);
+    const loopLen = Math.round(sr * LULLABY_LOOP);
+    for (let i = loopLen; i < data.length; i++) data[i - loopLen] += data[i];
+    lullabyBuffer = rendered;
+    return rendered;
+  })().catch(() => null);
+
+  return lullabyBuilding;
+}
+
+async function startAmbientMelody() {
   stopAmbientMelody();
-  melodyTimer = setInterval(() => {
-    if (!chimesEnabled) return;
-    const freq = MELODY[noteIndex % MELODY.length];
-    noteIndex++;
-    playChime(freq, 1.4, 0.07);
-  }, 1600);
+  const token = ++loopToken;
+  const ctx = getAudioContext();
+  if (!ctx) return;
+  const buf = await buildLullaby();
+  if (!buf || token !== loopToken || !chimesEnabled) return;
+
+  loopGain = ctx.createGain();
+  loopGain.gain.setValueAtTime(0.0001, ctx.currentTime);
+  loopGain.gain.exponentialRampToValueAtTime(1, ctx.currentTime + 2);
+  loopSrc = ctx.createBufferSource();
+  loopSrc.buffer = buf;
+  loopSrc.loop = true;
+  loopSrc.loopStart = 0;
+  loopSrc.loopEnd = LULLABY_LOOP;
+  loopSrc.connect(loopGain);
+  loopGain.connect(ctx.destination);
+  loopSrc.start();
 }
 
 function stopAmbientMelody() {
+  loopToken++;
   if (melodyTimer) {
     clearInterval(melodyTimer);
     melodyTimer = null;
   }
+  if (loopSrc && loopGain && audioCtx) {
+    const src = loopSrc;
+    const g = loopGain;
+    try {
+      g.gain.cancelScheduledValues(audioCtx.currentTime);
+      g.gain.setValueAtTime(Math.max(g.gain.value, 0.0001), audioCtx.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + 0.6);
+      src.stop(audioCtx.currentTime + 0.7);
+    } catch {}
+  }
+  loopSrc = null;
+  loopGain = null;
 }
 
 soundBtn?.addEventListener("click", (e) => {
@@ -605,7 +749,7 @@ and if ever you have those days na everything feels overwhelming, i hope you rem
 
 i don't know what the future holds, and honestly, i'm not trying to figure everything out right now. i'm just happy that i got to know you, and i'm grateful that somehow, our paths crossed.
 
-so ayun lang muna. hahahahaha. ang haba na pala nito, parang essay na ata instead of a secret message. 
+so ayun lang muna. hahahahaha. ang haba na pala nito, parang essay na ata instead of a secret message. 😭
 
 anyway, please take care of yourself always, anneee! keep being you, and don't forget to smile. i wish you nothing but the best, always.
 
